@@ -1,20 +1,16 @@
-# Publishes https://www.npmjs.com/package/olostep
+# Publishes https://www.npmjs.com/package/olostep with npm trusted publishing (OIDC); no npm token is stored.
+# One-time setup: the owner of the npm package adds olostep-api/olostep-js and this workflow file as a trusted
+# publisher, and the repository keeps OLOSTEP_API_KEY for the live test gate. npm expires a new trusted
+# publisher that does not complete a publish within 2 days.
 #
-# Release flow:
-#   1. Bump "version" in package.json (e.g. 1.1.0 -> 1.2.0) in a PR.
-#   2. Merge the PR to main.
-#   3. This workflow runs on the push to main, sees the new version is not yet
-#      on npm, runs the live test suite, publishes, and tags vX.Y.Z.
+# Release flow: bump "version" in package.json in a PR and merge it to main. Each run on main asks the npm
+# registry for the version in package.json. If npm has it, the run stops there. If npm does not have it, the run
+# executes the fast live tests, builds and smoke-tests the tarball, publishes those exact bytes, and tags vX.Y.Z.
+# So any run on main publishes while npm lacks that version, also one for a merge that leaves the version alone.
+# Map, crawl, and batch live tests run after the tag and report failures without blocking the release.
 #
-# Only the fast live tests (scrape, search, answers, etc.) gate the release.
-# Map, crawl and batch tests depend on how long those API jobs take, which
-# varies from run to run, so they run after publishing in a separate job
-# that reports failures without blocking the release.
-#   Merges that do not change the version publish nothing.
-#
-# Setup (one time): repo secrets NPM_TOKEN (npm automation token) and
-# OLOSTEP_API_KEY (used to gate the release on the live test suite).
-
+# If npm has a version but its tag is missing (for example, the tag push failed), tag the published commit:
+#   git tag vX.Y.Z <commit> && git push origin refs/tags/vX.Y.Z
 name: Publish to npm
 
 on:
@@ -23,82 +19,186 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write # needed to push the release tag
+  contents: read
+
+# One group per branch, so a manual run on another branch cannot replace a release that waits on main.
+# queue: max keeps every waiting run, so a version bump that waits behind another release is not dropped.
+concurrency:
+  group: olostep-npm-release-${{ github.ref }}
+  cancel-in-progress: false
+  queue: max
 
 jobs:
-  publish:
+  build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
-      published: ${{ steps.check.outputs.publish }}
+      publish: ${{ steps.version.outputs.publish }}
+      version: ${{ steps.version.outputs.version }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          node-version: "20"
-          registry-url: "https://registry.npmjs.org"
-
-      - run: npm ci
-
-      # Only publish when package.json has a version that is not on npm yet.
-      - name: Check whether this version needs publishing
-        id: check
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check package version
+        id: version
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          if npm view "olostep@$VERSION" version >/dev/null 2>&1; then
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "olostep@$VERSION is already on npm - nothing to publish"
-          else
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-            echo "olostep@$VERSION is new - will publish"
-          fi
-
-      - name: Type-check
-        if: steps.check.outputs.publish == 'true'
+          curl --fail --silent --show-error --retry 3 --max-time 60 \
+            --output "$RUNNER_TEMP/npm-package.json" https://registry.npmjs.org/olostep
+          node --input-type=module - "$VERSION" <<'JS'
+          import {appendFileSync, readFileSync} from 'node:fs';
+          const version = process.argv[2];
+          if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`Invalid package version: ${version}`);
+          const metadata = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/npm-package.json', 'utf8'));
+          const versions = metadata?.versions;
+          if (metadata?.name !== 'olostep' || typeof versions !== 'object' || versions === null || Array.isArray(versions)) {
+            throw new Error('Invalid npm registry response for olostep');
+          }
+          const publish = !Object.hasOwn(versions, version);
+          console.log(publish ? `npm does not have olostep@${version}, so this run releases it.` : `npm already has olostep@${version}, so this run releases nothing.`);
+          appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\npublish=${publish}\n`);
+          JS
+      - if: steps.version.outputs.publish == 'true'
+        run: npm ci
+      - if: steps.version.outputs.publish == 'true'
         run: npm run check:types
-
-      # Fast live API tests gate the release - a failure blocks publish.
-      # Map, crawl and batch tests run in the job-tests job below instead.
       - name: Live API tests (release gate)
-        if: steps.check.outputs.publish == 'true'
+        if: steps.version.outputs.publish == 'true'
         env:
           OLOSTEP_API_KEY: ${{ secrets.OLOSTEP_API_KEY }}
         run: |
-          if [ -z "$OLOSTEP_API_KEY" ]; then
-            echo "::error::OLOSTEP_API_KEY not set - refusing to publish without the live test gate"
-            exit 1
-          fi
+          : "${OLOSTEP_API_KEY:?Set OLOSTEP_API_KEY for the live release gate}"
           npm run test:release
-
-      - name: Publish to npm
-        if: steps.check.outputs.publish == 'true'
-        run: npm publish
+      # The digest is a step output, so code that runs in later steps cannot change it.
+      - name: Build and pack
+        id: pack
+        if: steps.version.outputs.publish == 'true'
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Tag the release
-        if: steps.check.outputs.publish == 'true'
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          git tag "v${{ steps.check.outputs.version }}"
-          git push origin "v${{ steps.check.outputs.version }}"
-
-  # Map, crawl and batch live tests. They run after the release is published,
-  # so a failure here can't block it, but it still marks the job and the run
-  # as failed so slow or broken job endpoints are visible.
-  job-tests:
-    needs: publish
-    if: needs.publish.outputs.published == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+          npm run build
+          mkdir release
+          npm pack --ignore-scripts --pack-destination release
+          sha256=$(sha256sum "release/olostep-$VERSION.tgz" | cut -d ' ' -f 1)
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+      - name: Smoke test the tarball
+        if: steps.version.outputs.publish == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA256: ${{ steps.pack.outputs.sha256 }}
+        run: |
+          archive="$PWD/release/olostep-$VERSION.tgz"
+          consumer=$(mktemp -d)
+          (
+            cd "$consumer"
+            npm install --ignore-scripts --no-audit --no-fund "$archive"
+            node --input-type=module - "$VERSION" <<'JS'
+          import assert from 'node:assert/strict';
+          import {createRequire} from 'node:module';
+          import Olostep from 'olostep';
+          const metadata = createRequire(import.meta.url)('olostep/package.json');
+          assert.equal(metadata.name, 'olostep');
+          assert.equal(metadata.version, process.argv[2]);
+          assert.equal(typeof Olostep, 'function');
+          JS
+          )
+          echo "$SHA256  $archive" | sha256sum --check --strict
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: steps.version.outputs.publish == 'true'
         with:
-          node-version: "20"
+          name: checked-npm-package
+          path: release/
+          if-no-files-found: error
+          overwrite: true
 
+  publish:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      # No registry-url: npm gets its token from OIDC. Without the placeholder token that registry-url adds,
+      # a failed OIDC exchange stops with ENEEDAUTH instead of sending a fake token and failing with E401 or E404.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: checked-npm-package
+          path: release
+      # ENEEDAUTH here means that npm did not accept the OIDC token. Check the trusted publisher on npmjs.com.
+      - name: Publish the checked tarball
+        working-directory: release
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          echo "$SHA256  olostep-$VERSION.tgz" | sha256sum --check --strict
+          tar -xOzf "olostep-$VERSION.tgz" package/package.json > "$RUNNER_TEMP/manifest.json"
+          node --input-type=module - "$VERSION" <<'JS'
+          import {readFileSync} from 'node:fs';
+          const manifest = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/manifest.json', 'utf8'));
+          if (manifest.name !== 'olostep' || manifest.version !== process.argv[2]) throw new Error(`The tarball is not olostep@${process.argv[2]}`);
+          if ('publishConfig' in manifest) throw new Error('The tarball sets publishConfig, which can change how npm publishes.');
+          JS
+          npm publish "./olostep-$VERSION.tgz" --ignore-scripts --registry https://registry.npmjs.org/
+
+  tag:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      # A rerun passes when the tag already points to this commit, and fails when it points elsewhere.
+      - name: Tag the release
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          found=0
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null || found=$?
+          if [ "$found" -eq 0 ]; then
+            git fetch --no-tags --depth=1 origin "+refs/tags/$tag:refs/tags/$tag"
+            tagged=$(git rev-parse "refs/tags/$tag^{commit}")
+            if [ "$tagged" != "$GITHUB_SHA" ]; then
+              echo "::error::$tag points to $tagged, not to the published commit $GITHUB_SHA"
+              exit 1
+            fi
+            echo "$tag already points to $GITHUB_SHA"
+          elif [ "$found" -eq 2 ]; then
+            git tag "$tag" "$GITHUB_SHA"
+            git push origin "refs/tags/$tag"
+          else
+            exit "$found"
+          fi
+
+  # Map, crawl, and batch live tests depend on how long those API jobs take. They run after the tag,
+  # so a failure cannot block the release, but it still marks the run as failed.
+  job-tests:
+    needs: tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
       - run: npm ci
-
       - name: Live API tests (map, crawl, batch)
         env:
           OLOSTEP_API_KEY: ${{ secrets.OLOSTEP_API_KEY }}
