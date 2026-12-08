@@ -1,5 +1,5 @@
 import {OlostepTransport} from '../http/transport.js';
-import {CrawlRequest, PagesIteratorOptions} from '../types.js';
+import {CrawlRequest, PagesIteratorOptions, WaitTillDoneOptions} from '../types.js';
 import {OlostepResource} from './base.js';
 import {CrawlPage} from '../client_state/CrawlPage.js';
 import {Crawl} from '../client_state/Crawl.js';
@@ -60,8 +60,11 @@ export class CrawlNamespace extends OlostepResource {
     return data;
   }
 
-  async waitTillDone(crawlId: string): Promise<void> {
-    throw new Error('waitTillDone not implemented yet.');
+  async waitTillDone(crawlId: string, options?: WaitTillDoneOptions): Promise<void> {
+    // Reuse the polling of the Crawl job object: checks the status every
+    // checkEveryNSecs seconds (default 10) until the crawl is completed or
+    // failed, and throws after timeoutSeconds (default 600).
+    await new Crawl(this.transport, {id: crawlId}).waitTillDone(options);
   }
 
   async *pages(
