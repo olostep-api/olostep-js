@@ -1,5 +1,5 @@
 import {OlostepTransport} from '../http/transport.js';
-import {BatchItem as BatchItemType, BatchRequestOptions, Format, ItemsIteratorOptions, LinksOnPageOptions, ParserRef} from '../types.js';
+import {BatchItem as BatchItemType, BatchRequestOptions, Format, ItemsIteratorOptions, LinksOnPageOptions, ParserRef, WaitTillDoneOptions} from '../types.js';
 import {OlostepResource} from './base.js';
 import {Batch} from '../client_state/Batch.js';
 import {BatchItem} from '../client_state/BatchItem.js';
@@ -107,9 +107,11 @@ export class BatchNamespace extends OlostepResource {
     return data;
   }
 
-  async waitTillDone(batchId: string): Promise<void> {
-    // Placeholder (future: poll info until done or fail)
-    throw new Error('waitTillDone not implemented yet.');
+  async waitTillDone(batchId: string, options?: WaitTillDoneOptions): Promise<void> {
+    // Reuse the polling of the Batch job object: checks the status every
+    // checkEveryNSecs seconds (default 10) until the batch is completed or
+    // failed, and throws after timeoutSeconds (default 600).
+    await new Batch(this.transport, {id: batchId}).waitTillDone(options);
   }
 
   async *items(
