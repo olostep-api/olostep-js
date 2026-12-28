@@ -1,5 +1,5 @@
 import {OlostepTransport} from '../http/transport.js';
-import {Action, Format, LinksOnPageOptions, ParserRef, ScrapeRequest, ScrapeStorageOptions, ScreenSize} from '../types.js';
+import {Action, Format, LinksOnPageOptions, MetadataUpdateInput, ParserRef, ScrapeRequest, ScrapeStorageOptions, ScreenSize} from '../types.js';
 import {OlostepResource} from './base.js';
 import {ScrapeResult} from '../client_state/ScrapeResult.js';
 import {normalizeToCamel} from '../casing.js';
@@ -97,6 +97,15 @@ export class ScrapeNamespace extends OlostepResource {
       body: payload
     });
     return new ScrapeResult(data as Record<string, unknown>);
+  }
+
+  async updateMetadata(id: string, metadata: MetadataUpdateInput) {
+    const {data} = await this.transport.request<Record<string, unknown>>({
+      method: 'POST',
+      path: `/scrapes/${encodeURIComponent(id)}`,
+      body: {metadata}
+    });
+    return new ScrapeResult(data);
   }
 
   async get(scrapeId: string) {

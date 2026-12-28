@@ -15,6 +15,9 @@ export class SearchResult {
   public readonly credits_consumed: number;
 
   public readonly links: SearchLink[];
+  public readonly people: Record<string, unknown>[];
+  public readonly companies: Record<string, unknown>[];
+  public readonly parameters?: Record<string, unknown>;
   public readonly json_content?: string | null;
   public readonly json_hosted_url?: string | null;
   public readonly size_exceeded: boolean;
@@ -31,6 +34,9 @@ export class SearchResult {
 
     const result = (data.result as Record<string, unknown>) ?? {};
     this.links = (result.links as SearchLink[]) ?? [];
+    this.people = (result.people as Record<string, unknown>[]) ?? [];
+    this.companies = (result.companies as Record<string, unknown>[]) ?? [];
+    this.parameters = result.parameters as Record<string, unknown> | undefined;
     this.json_content = result.json_content as string | null | undefined;
     this.json_hosted_url = result.json_hosted_url as string | null | undefined;
     this.size_exceeded = (result.size_exceeded as boolean) ?? false;

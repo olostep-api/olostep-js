@@ -1,5 +1,5 @@
 import {OlostepTransport} from '../http/transport.js';
-import {BatchItem as BatchItemType, BatchRequestOptions, Format, ItemsIteratorOptions, LinksOnPageOptions, ParserRef} from '../types.js';
+import {BatchItem as BatchItemType, BatchRequestOptions, Format, ItemsIteratorOptions, LinksOnPageOptions, MetadataUpdateInput, ParserRef} from '../types.js';
 import {OlostepResource} from './base.js';
 import {Batch} from '../client_state/Batch.js';
 import {BatchItem} from '../client_state/BatchItem.js';
@@ -91,10 +91,20 @@ export class BatchNamespace extends OlostepResource {
       path: '/batches',
       body: {
         items,
+        metadata: normalizedOptions?.metadata,
         country: normalizedOptions?.country,
         parser: toParserPayload(normalizedOptions?.parser, normalizedOptions?.parserId),
         links_on_page: toLinksOnPagePayload(normalizedOptions?.linksOnPage)
       }
+    });
+    return new Batch(this.transport, data);
+  }
+
+  async updateMetadata(id: string, metadata: MetadataUpdateInput) {
+    const {data} = await this.transport.request<BatchResponse>({
+      method: 'POST',
+      path: `/batches/${encodeURIComponent(id)}`,
+      body: {metadata}
     });
     return new Batch(this.transport, data);
   }

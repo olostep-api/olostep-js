@@ -1,5 +1,5 @@
 import {OlostepTransport} from '../http/transport.js';
-import {MapRequest} from '../types.js';
+import {MapRequest, MetadataUpdateInput} from '../types.js';
 import {OlostepResource} from './base.js';
 import {Map} from '../client_state/Map.js';
 import {normalizeToCamel} from '../casing.js';
@@ -25,6 +25,7 @@ export class MapNamespace extends OlostepResource {
   async create(input: string | MapRequest) {
     const payload: MapRequest = typeof input === 'string' ? {url: input} : normalizeToCamel(input);
     const body = {
+      metadata: payload.metadata,
       url: payload.url,
       search_query: payload.searchQuery,
       top_n: payload.topN,
@@ -36,6 +37,15 @@ export class MapNamespace extends OlostepResource {
       method: 'POST',
       path: '/maps',
       body
+    });
+    return new Map(this.transport, data);
+  }
+
+  async updateMetadata(id: string, metadata: MetadataUpdateInput) {
+    const {data} = await this.transport.request<MapResponse>({
+      method: 'POST',
+      path: `/maps/${encodeURIComponent(id)}`,
+      body: {metadata}
     });
     return new Map(this.transport, data);
   }

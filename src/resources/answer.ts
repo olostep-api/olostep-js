@@ -1,5 +1,5 @@
 import {OlostepTransport} from '../http/transport.js';
-import {AnswerRequest} from '../types.js';
+import {AnswerRequest, MetadataUpdateInput} from '../types.js';
 import {OlostepResource} from './base.js';
 import {AnswerResult} from '../client_state/AnswerResult.js';
 import {normalizeToCamel} from '../casing.js';
@@ -8,6 +8,7 @@ const normalizeAnswerInput = (input: string | AnswerRequest): AnswerRequest =>
   typeof input === 'string' ? {task: input} : input;
 
 const buildAnswerPayload = (input: AnswerRequest) => ({
+  metadata: input.metadata,
   task: input.task,
   json_format: input.jsonFormat
 });
@@ -24,6 +25,15 @@ export class AnswerNamespace extends OlostepResource {
       method: 'POST',
       path: '/answers',
       body: payload
+    });
+    return new AnswerResult(data);
+  }
+
+  async updateMetadata(id: string, metadata: MetadataUpdateInput) {
+    const {data} = await this.transport.request<Record<string, unknown>>({
+      method: 'POST',
+      path: `/answers/${encodeURIComponent(id)}`,
+      body: {metadata}
     });
     return new AnswerResult(data);
   }

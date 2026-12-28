@@ -1,5 +1,5 @@
 import {OlostepTransport} from '../http/transport.js';
-import {CrawlRequest, PagesIteratorOptions} from '../types.js';
+import {CrawlRequest, MetadataUpdateInput, PagesIteratorOptions} from '../types.js';
 import {OlostepResource} from './base.js';
 import {CrawlPage} from '../client_state/CrawlPage.js';
 import {Crawl} from '../client_state/Crawl.js';
@@ -33,6 +33,7 @@ export class CrawlNamespace extends OlostepResource {
   async create(input: string | CrawlRequest) {
     const payload: CrawlRequest = typeof input === 'string' ? {url: input} : normalizeToCamel(input);
     const body = {
+      metadata: payload.metadata,
       start_url: payload.startUrl ?? payload.url,
       max_pages: payload.maxPages,
       include_urls: this.normalizePatterns(payload.includeUrls),
@@ -48,6 +49,15 @@ export class CrawlNamespace extends OlostepResource {
       method: 'POST',
       path: '/crawls',
       body
+    });
+    return new Crawl(this.transport, data);
+  }
+
+  async updateMetadata(id: string, metadata: MetadataUpdateInput) {
+    const {data} = await this.transport.request<CrawlResponse>({
+      method: 'POST',
+      path: `/crawls/${encodeURIComponent(id)}`,
+      body: {metadata}
     });
     return new Crawl(this.transport, data);
   }

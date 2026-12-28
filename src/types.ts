@@ -92,6 +92,14 @@ export interface ScrapeStorageOptions {
   expiresIn: ScrapeStorageExpiresIn;
 }
 
+export type MetadataValue = string | number | boolean;
+
+/** Customer metadata accepted when creating a resource. Pass `""` or `null` to leave empty. */
+export type MetadataInput = Record<string, MetadataValue | null | undefined> | '' | null;
+
+/** Customer metadata accepted when updating a resource. Pass `null` per key or `""`/`null` to clear the map. */
+export type MetadataUpdateInput = Record<string, MetadataValue | null | undefined> | '' | null;
+
 interface ScrapeRequestBase {
   url: string;
   formats?: Format | Format[] | string | string[];
@@ -109,7 +117,7 @@ interface ScrapeRequestBase {
   screenSize?: ScreenSize;
   /** Storage retention config. Omit to use the default (7 days). */
   storage?: ScrapeStorageOptions;
-  metadata?: Record<string, Primitive>;
+  metadata?: MetadataInput;
 }
 export type ScrapeRequest = FlexibleInput<ScrapeRequestBase>;
 
@@ -124,6 +132,7 @@ interface BatchRequestOptionsBase {
   parser?: ParserRef | string;
   parserId?: string;
   linksOnPage?: LinksOnPageOptions;
+  metadata?: MetadataInput;
 }
 export type BatchRequestOptions = FlexibleInput<BatchRequestOptionsBase>;
 
@@ -139,6 +148,7 @@ interface CrawlRequestBase {
   searchQuery?: string;
   topN?: number;
   webhookUrl?: string;
+  metadata?: MetadataInput;
 }
 export type CrawlRequest = FlexibleInput<CrawlRequestBase>;
 
@@ -149,12 +159,14 @@ interface MapRequestBase {
   includeSubdomain?: boolean;
   includeUrls?: string | string[];
   excludeUrls?: string | string[];
+  metadata?: MetadataInput;
 }
 export type MapRequest = FlexibleInput<MapRequestBase>;
 
 interface AnswerRequestBase {
   task: string;
   jsonFormat?: Record<string, unknown>;
+  metadata?: MetadataInput;
 }
 export type AnswerRequest = FlexibleInput<AnswerRequestBase>;
 
@@ -165,14 +177,38 @@ interface SearchScrapeOptionsBase {
 }
 export type SearchScrapeOptions = FlexibleInput<SearchScrapeOptionsBase>;
 
-interface SearchRequestBase {
-  query: string;
+type SearchPeopleParameters = FlexibleInput<{
+  name?: string;
+  jobTitle?: string;
+  location?: string;
+  yearsOfExperience?: number;
+  currentEmployer?: string;
+}>;
+
+type SearchCompanyParameters = FlexibleInput<{
+  name?: string;
+  location?: string;
+  size?: number;
+  revenueUsd?: number;
+}>;
+
+export type SearchCategory =
+  | { type: 'any' }
+  | { type: 'people'; parameters?: SearchPeopleParameters }
+  | { type: 'companies'; parameters?: SearchCompanyParameters };
+
+interface SearchOptions {
   limit?: number;
   includeDomains?: string[];
   excludeDomains?: string[];
   scrapeOptions?: SearchScrapeOptions;
+  metadata?: MetadataInput;
 }
-export type SearchRequest = FlexibleInput<SearchRequestBase>;
+
+export type SearchRequest = FlexibleInput<SearchOptions> & (
+  | { query: string; category?: SearchCategory }
+  | { query?: string; category: SearchCategory }
+);
 
 interface RetrieveRequestBase {
   retrieveId: string;
