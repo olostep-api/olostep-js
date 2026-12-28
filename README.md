@@ -298,6 +298,27 @@ const scrape = await client.scrapes.create({
 });
 ```
 
+#### Webhooks and Metadata
+
+Register team webhooks, rotate signing secrets, inspect deliveries, and update customer metadata across resources:
+
+```ts
+const hook = await client.webhooks.create({
+  url: 'https://example.com/webhooks',
+  enabledEvents: ['batch.completed', 'crawl.completed'],
+  description: 'Production webhook',
+  metadata: {env: 'prod'}
+});
+
+// Rotate signing secret and inspect deliveries
+const rotated = await client.webhooks.rotateSecret(hook.id, {expirePreviousAfter: 3600});
+const deliveries = await client.webhooks.listDeliveries({webhookId: hook.id, limit: 10});
+
+// Merge or clear metadata on scrapes, batches, crawls, maps, answers, and searches
+await client.scrapes.updateMetadata('scrape_123', {env: 'staging', old_key: null});
+await client.batches.updateMetadata('batch_123', null);
+```
+
 ### Client Configuration
 
 ```ts

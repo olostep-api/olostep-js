@@ -16,6 +16,7 @@ interface CrawlPagesResponse {
 
 export class Crawl {
   public readonly id: string;
+  public readonly metadata?: Record<string, unknown>;
   private readonly transport: OlostepTransport;
   [key: string]: unknown;
 

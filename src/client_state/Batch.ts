@@ -24,6 +24,7 @@ interface BatchItemsPage {
 
 export class Batch {
   public readonly id: string;
+  public readonly metadata?: Record<string, unknown>;
   public readonly total_urls: number;
   private readonly transport: OlostepTransport;
   [key: string]: unknown;

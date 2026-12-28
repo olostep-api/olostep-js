@@ -28,3 +28,5 @@ export type {OlostepClientOptions} from './config.js';
 export {normalizeToCamel} from './casing.js';
 export type {FlexibleInput} from './casing.js';
 
+export * from './resources/webhook.js';
+export * from './client_state/WebhookResult.js';

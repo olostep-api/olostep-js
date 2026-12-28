@@ -7,6 +7,7 @@ interface MapHandleData extends Record<string, unknown> {
 
 export class Map {
   public readonly id: string;
+  public readonly metadata?: Record<string, unknown>;
   private readonly transport: OlostepTransport;
   private readonly urlsList: string[];
   [key: string]: unknown;
