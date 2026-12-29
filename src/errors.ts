@@ -13,12 +13,70 @@ export interface ResponseMetadata {
   headers?: Record<string, string | string[] | undefined>;
 }
 
+export interface ErrorFieldDetail {
+  field: string;
+  message: string;
+}
+
+export interface ErrorResponse {
+  object: 'error';
+  id?: string;
+  code: string;
+  type?: string;
+  status: number;
+  title?: string;
+  detail?: string;
+  errors?: ErrorFieldDetail[];
+  reason?: string;
+  monitor_id?: string;
+  warning?: string;
+  urls_count?: number;
+  scrape_id?: string;
+  url?: string;
+  parser?: string;
+  parser_output?: unknown;
+  tls_code?: string;
+  refusal_code?: string;
+  feature?: string;
+  team_id?: string;
+  retry_after?: number;
+  limit?: string;
+  resource?: string;
+  resource_id?: string;
+  docs_url?: string;
+  duplicates?: Record<string, number>;
+  field?: string;
+  restriction?: string;
+  product?: string;
+  permission?: string;
+  usage_limit_reached?: true;
+  [key: string]: unknown;
+}
+
 export interface ErrorDetails {
   request?: RequestMetadata;
   response?: ResponseMetadata;
+  errorResponse?: ErrorResponse;
   cause?: unknown;
   [key: string]: unknown;
 }
+
+const ERROR_ENVELOPE_OBJECT = 'error';
+
+export const parseErrorResponse = (body: unknown): ErrorResponse | undefined => {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return undefined;
+  }
+  const record = body as Record<string, unknown>;
+  if (
+    record.object !== ERROR_ENVELOPE_OBJECT ||
+    typeof record.code !== 'string' ||
+    typeof record.status !== 'number'
+  ) {
+    return undefined;
+  }
+  return record as ErrorResponse;
+};
 
 const serialize = (value: unknown) => {
   try {
@@ -58,11 +116,109 @@ export class OlostepAPIConnectionError extends OlostepBaseError {
   }
 }
 
-export class OlostepServerError extends OlostepBaseError {}
+export class OlostepServerError extends OlostepBaseError {
+  public readonly errorResponse?: ErrorResponse;
+
+  constructor(message: string, details?: ErrorDetails) {
+    const errorResponse = details?.errorResponse ?? parseErrorResponse(details?.response?.body);
+    const enrichedDetails = errorResponse && !details?.errorResponse
+      ? {...details, errorResponse}
+      : details;
+    super(message, enrichedDetails);
+    this.errorResponse = errorResponse;
+  }
+
+  get code(): string | undefined {
+    return this.errorResponse?.code;
+  }
+
+  get errorId(): string | undefined {
+    return this.errorResponse?.id;
+  }
+
+  get statusCode(): number | undefined {
+    return this.errorResponse?.status ?? this.details?.response?.status;
+  }
+
+  get title(): string | undefined {
+    return this.errorResponse?.title;
+  }
+
+  get detail(): string | undefined {
+    return this.errorResponse?.detail;
+  }
+
+  get retryAfter(): number | undefined {
+    const raw = this.errorResponse?.retry_after;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : undefined;
+  }
+}
 
 export class OlostepServerTemporaryIssue extends OlostepServerError {
-  constructor(details?: ErrorDetails) {
-    super('The Olostep API reported a temporary issue; retry later.', details);
+  constructor(details?: ErrorDetails, message?: string) {
+    super(message ?? 'The Olostep API reported a temporary issue; retry later.', details);
+  }
+}
+
+export class OlostepServerRateLimitError extends OlostepServerTemporaryIssue {
+  private readonly retryAfterOverride?: number;
+
+  constructor(message?: string, details?: ErrorDetails, retryAfterSeconds?: number) {
+    super(
+      details,
+      message ??
+        details?.errorResponse?.detail ??
+        details?.errorResponse?.title ??
+        'Olostep API rate limit exceeded; retry later.'
+    );
+    this.retryAfterOverride = retryAfterSeconds;
+  }
+
+  override get retryAfter(): number | undefined {
+    if (
+      typeof this.retryAfterOverride === 'number' &&
+      Number.isFinite(this.retryAfterOverride) &&
+      this.retryAfterOverride >= 0
+    ) {
+      return this.retryAfterOverride;
+    }
+    return super.retryAfter;
+  }
+}
+
+export class OlostepServerConflictError extends OlostepServerError {
+  constructor(message?: string, details?: ErrorDetails) {
+    super(
+      message ??
+        details?.errorResponse?.detail ??
+        details?.errorResponse?.title ??
+        'The request conflicts with the current state of the resource.',
+      details
+    );
+  }
+}
+
+export class OlostepServerGoneError extends OlostepServerError {
+  constructor(message?: string, details?: ErrorDetails) {
+    super(
+      message ??
+        details?.errorResponse?.detail ??
+        details?.errorResponse?.title ??
+        'The requested Olostep resource is no longer available.',
+      details
+    );
+  }
+}
+
+export class OlostepServerUnprocessableEntity extends OlostepServerError {
+  constructor(message?: string, details?: ErrorDetails) {
+    super(
+      message ??
+        details?.errorResponse?.detail ??
+        details?.errorResponse?.title ??
+        'The request could not be processed due to invalid parameters.',
+      details
+    );
   }
 }
 

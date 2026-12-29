@@ -2,21 +2,29 @@ import fetch, {HeadersInit} from 'node-fetch';
 
 import {RetryOptions} from '../config.js';
 import {
+  ErrorDetails,
+  ErrorResponse,
   OlostepAPIConnectionError,
   OlostepServerAuthFailed,
   OlostepServerBlacklistedDomain,
+  OlostepServerConflictError,
   OlostepServerCreditsExhausted,
+  OlostepServerError,
   OlostepServerFeatureApprovalRequired,
+  OlostepServerGoneError,
   OlostepServerInternalNetworkIssue,
   OlostepServerInvalidEndpointCalled,
   OlostepServerNetworkBusy,
   OlostepServerNoResultInResponse,
   OlostepServerOutOfResources,
   OlostepServerParserNotFound,
+  OlostepServerRateLimitError,
   OlostepServerRequestUnprocessable,
   OlostepServerResourceNotFound,
   OlostepServerTemporaryIssue,
-  OlostepServerUnknownIssue
+  OlostepServerUnknownIssue,
+  OlostepServerUnprocessableEntity,
+  parseErrorResponse
 } from '../errors.js';
 
 import {RequestMetadata, ResponseMetadata} from '../errors.js';
@@ -37,17 +45,27 @@ export interface HttpResponse<TData = unknown> {
   data: TData;
 }
 
+const ERROR_CODE_INVALID_API_KEY = 'invalid_api_key';
+const ERROR_CODE_USAGE_LIMIT_REACHED = 'usage_limit_reached';
+const ERROR_CODE_CREDITS_EXHAUSTED = 'credits_exhausted';
+const ERROR_CODE_ROUTE_NOT_FOUND = 'route_not_found';
+const ERROR_TITLE_ROUTE_NOT_FOUND = 'route not found';
+const HEADER_RETRY_AFTER = 'retry-after';
+const HEADER_AMZN_ERROR_TYPE = 'x-amzn-errortype';
+const AMZN_INCOMPLETE_SIGNATURE = 'IncompleteSignatureException';
+const MAX_RETRY_AFTER_MS = 60_000;
+const HTTP_DATE_PATTERN = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),/i;
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Same policy as the Python SDK: transient server problems are retried, including the API's sporadic
-// "unprocessable" responses; auth, credits, blacklisted domains and missing resources fail at once.
+// "unprocessable" responses; auth, credits, blacklisted domains, 409/410/422, and missing resources fail at once.
 const isRetryable = (error: unknown) =>
   (error instanceof OlostepServerRequestUnprocessable && !(error instanceof OlostepServerParserNotFound)) ||
   error instanceof OlostepServerTemporaryIssue ||
   error instanceof OlostepServerNoResultInResponse ||
   error instanceof OlostepServerNetworkBusy ||
-  error instanceof OlostepServerInternalNetworkIssue ||
-  (error instanceof OlostepServerUnknownIssue && error.details?.response?.status === 429);
+  error instanceof OlostepServerInternalNetworkIssue;
 
 const buildQueryString = (query?: HttpRequest['query']) => {
   if (!query) {
@@ -115,6 +133,39 @@ const extractMessage = (body: unknown): string | undefined => {
     if (typeof record.message === 'string') {
       return record.message;
     }
+    if (typeof record.detail === 'string') {
+      return record.detail;
+    }
+    if (typeof record.title === 'string') {
+      return record.title;
+    }
+  }
+  return undefined;
+};
+
+const parseRetryAfterSeconds = (
+  errorResponse: ErrorResponse | undefined,
+  headers: Record<string, string>
+): number | undefined => {
+  if (typeof errorResponse?.retry_after === 'number' && Number.isFinite(errorResponse.retry_after) && errorResponse.retry_after >= 0) {
+    return errorResponse.retry_after;
+  }
+  const headerValue = headers[HEADER_RETRY_AFTER];
+  if (!headerValue) {
+    return undefined;
+  }
+  const trimmed = headerValue.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric) && numeric >= 0) {
+      return numeric;
+    }
+  }
+  if (HTTP_DATE_PATTERN.test(trimmed)) {
+    const parsedDate = Date.parse(trimmed);
+    if (Number.isFinite(parsedDate)) {
+      return Math.max((parsedDate - Date.now()) / 1000, 0);
+    }
   }
   return undefined;
 };
@@ -147,8 +198,11 @@ interface ErrorContext {
 const handleErrorResponse = (context: ErrorContext): never => {
   const {status, body, rawBody, headers, request, apiKey} = context;
   const response = toResponseMetadata(status, headers, body ?? rawBody);
-  const details = {request, response};
-  const message = extractMessage(body) ?? rawBody;
+  const errorResponse = parseErrorResponse(body);
+  const details: ErrorDetails & {request: RequestMetadata; response: ResponseMetadata} = errorResponse
+    ? {request, response, errorResponse}
+    : {request, response};
+  const message = extractMessage(body) || rawBody || undefined;
   const bodyRecord = body && typeof body === 'object' ? (body as Record<string, unknown>) : undefined;
 
   const isNotEnoughResources =
@@ -166,36 +220,53 @@ const handleErrorResponse = (context: ErrorContext): never => {
     }
     case 401: {
       // Older endpoints send {invalid_api_key: true}; newer ones send {code: "invalid_api_key"}.
-      const isInvalidKey = bodyRecord?.invalid_api_key === true || bodyRecord?.code === 'invalid_api_key';
+      const isInvalidKey =
+        bodyRecord?.invalid_api_key === true || bodyRecord?.code === ERROR_CODE_INVALID_API_KEY;
       if (isInvalidKey) {
         throw new OlostepServerAuthFailed(apiKey, details);
       }
       throw new OlostepServerBlacklistedDomain(details);
     }
     case 402: {
-      const usageLimitReached = bodyRecord?.usage_limit_reached === true;
+      const usageLimitReached =
+        bodyRecord?.usage_limit_reached === true ||
+        bodyRecord?.code === ERROR_CODE_USAGE_LIMIT_REACHED ||
+        bodyRecord?.code === ERROR_CODE_CREDITS_EXHAUSTED;
       if (usageLimitReached) {
         throw new OlostepServerCreditsExhausted(message, details);
       }
       throw new OlostepServerAuthFailed(apiKey, details);
     }
     case 403: {
-      const errType = headers['x-amzn-errortype'];
-      if (errType === 'IncompleteSignatureException' && bodyContains(rawBody, 'Invalid key=value pair')) {
+      const errType = headers[HEADER_AMZN_ERROR_TYPE];
+      if (errType === AMZN_INCOMPLETE_SIGNATURE && bodyContains(rawBody, 'Invalid key=value pair')) {
         throw new OlostepServerInvalidEndpointCalled(request, response);
       }
       throw new OlostepServerFeatureApprovalRequired(details);
     }
     case 404:
       // Unknown method/path. The API used to answer with an AWS 403 (handled above);
-      // it now sends a 404 titled "route not found" instead of e.g. "batch not found".
-      if (bodyRecord?.title === 'route not found') {
+      // it now sends a 404 titled "route not found" or coded "route_not_found".
+      if (
+        bodyRecord?.code === ERROR_CODE_ROUTE_NOT_FOUND ||
+        bodyRecord?.title === ERROR_TITLE_ROUTE_NOT_FOUND
+      ) {
         throw new OlostepServerInvalidEndpointCalled(request, response);
       }
       if (isNotEnoughResources) {
         throw new OlostepServerOutOfResources(details);
       }
       throw new OlostepServerResourceNotFound(response);
+    case 409:
+      throw new OlostepServerConflictError(message, details);
+    case 410:
+      throw new OlostepServerGoneError(message, details);
+    case 422:
+      throw new OlostepServerUnprocessableEntity(message, details);
+    case 429: {
+      const retryAfterSeconds = parseRetryAfterSeconds(errorResponse, headers);
+      throw new OlostepServerRateLimitError(message, details, retryAfterSeconds);
+    }
     case 501: {
       const isCapacityReached = bodyRecord?.max_capacity_reached === true || bodyContains(rawBody, '"max_capacity_reached":true');
       if (isCapacityReached) {
@@ -295,14 +366,21 @@ export class OlostepTransport {
         apiError = err;
       }
       if (isRetryable(apiError) && !isLastAttempt) {
-        await this.backoff(attempt);
+        if (apiError instanceof OlostepServerRateLimitError && apiError.retryAfter !== undefined) {
+          const delayMs = Math.min(Math.max(Math.round(apiError.retryAfter * 1000), 0), MAX_RETRY_AFTER_MS);
+          await sleep(delayMs);
+        } else {
+          await this.backoff(attempt);
+        }
         continue;
       }
       // Kept wrapped in OlostepAPIConnectionError (with the specific error in details.cause) so existing
       // catch blocks keep working; the message now says the API answered instead of "Failed to reach".
       const reason = apiError instanceof Error ? apiError.message : String(apiError);
+      const errorResponse = apiError instanceof OlostepServerError ? apiError.errorResponse : undefined;
       throw new OlostepAPIConnectionError(`Olostep API request failed (${input.method} ${input.path}): ${reason}`, {
-        cause: apiError
+        cause: apiError,
+        ...(errorResponse ? {errorResponse} : {})
       });
     }
   }

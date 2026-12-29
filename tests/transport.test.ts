@@ -9,15 +9,19 @@ import {
   OlostepAPIConnectionError,
   OlostepServerAuthFailed,
   OlostepServerBlacklistedDomain,
+  OlostepServerConflictError,
   OlostepServerCreditsExhausted,
+  OlostepServerGoneError,
   OlostepServerInvalidEndpointCalled,
+  OlostepServerRateLimitError,
   OlostepServerResourceNotFound,
-  OlostepServerTemporaryIssue
+  OlostepServerTemporaryIssue,
+  OlostepServerUnprocessableEntity
 } from '../src/errors.js';
 
 const KEY = 'olostep_test_key_abcdefghijklmnop1234';
 
-type Reply = {status: number; body: unknown};
+type Reply = {status: number; body: unknown; headers?: Record<string, string>};
 let server: Server;
 let baseUrl: string;
 let replies: Reply[];
@@ -29,7 +33,7 @@ beforeAll(async () => {
     req.resume();
     req.on('end', () => {
       const reply = replies.length > 1 ? replies.shift()! : replies[0];
-      res.writeHead(reply.status, {'content-type': 'application/json'});
+      res.writeHead(reply.status, {'content-type': 'application/json', ...reply.headers});
       res.end(JSON.stringify(reply.body));
     });
   });
@@ -159,6 +163,181 @@ describe('error handling', () => {
 
     expect(error).toBeInstanceOf(OlostepAPIConnectionError);
     expect(error.message).toMatch(/^Failed to reach Olostep API/);
+  });
+
+  test('402 with code credits_exhausted or usage_limit_reached maps to credits exhausted with ErrorResponse', async () => {
+    for (const code of ['credits_exhausted', 'usage_limit_reached']) {
+      requests = [];
+      replies = [
+        {
+          status: 402,
+          body: {
+            object: 'error',
+            id: 'err_402',
+            code,
+            type: 'billing_error',
+            status: 402,
+            title: 'Credits exhausted',
+            detail: 'Upgrade your plan to continue.'
+          }
+        }
+      ];
+      const error = await client().scrapes.create({url: 'https://example.com'}).catch((err) => err);
+
+      expect(causeOf(error)).toBeInstanceOf(OlostepServerCreditsExhausted);
+      expect(causeOf(error).code).toBe(code);
+      expect(causeOf(error).errorId).toBe('err_402');
+      expect(causeOf(error).detail).toBe('Upgrade your plan to continue.');
+      expect(error.details?.errorResponse?.code).toBe(code);
+      expect(requests).toHaveLength(1);
+    }
+  });
+
+  test('404 with code route_not_found maps to invalid endpoint', async () => {
+    replies = [
+      {
+        status: 404,
+        body: {
+          object: 'error',
+          id: 'err_404',
+          code: 'route_not_found',
+          type: 'invalid_request_error',
+          status: 404,
+          title: 'Not found'
+        }
+      }
+    ];
+    const error = await client().scrapes.create({url: 'https://example.com'}).catch((err) => err);
+
+    expect(causeOf(error)).toBeInstanceOf(OlostepServerInvalidEndpointCalled);
+    expect(causeOf(error).code).toBe('route_not_found');
+    expect(requests).toHaveLength(1);
+  });
+
+  test('409 maps to OlostepServerConflictError and is not retried', async () => {
+    replies = [
+      {
+        status: 409,
+        body: {
+          object: 'error',
+          id: 'err_409',
+          code: 'idempotency_conflict',
+          type: 'conflict_error',
+          status: 409,
+          title: 'Idempotency conflict',
+          detail: 'A request with this Idempotency-Key is still in flight.'
+        }
+      }
+    ];
+    const error = await client().scrapes.create({url: 'https://example.com'}).catch((err) => err);
+
+    expect(causeOf(error)).toBeInstanceOf(OlostepServerConflictError);
+    expect(causeOf(error).code).toBe('idempotency_conflict');
+    expect(causeOf(error).statusCode).toBe(409);
+    expect(error.details?.errorResponse?.id).toBe('err_409');
+    expect(requests).toHaveLength(1);
+  });
+
+  test('410 maps to OlostepServerGoneError and is not retried', async () => {
+    replies = [
+      {
+        status: 410,
+        body: {
+          object: 'error',
+          id: 'err_410',
+          code: 'resource_expired',
+          type: 'invalid_request_error',
+          status: 410,
+          title: 'Resource expired',
+          detail: 'This scrape result has expired.'
+        }
+      }
+    ];
+    const error = await client().scrapes.get('scrape_old').catch((err) => err);
+
+    expect(causeOf(error)).toBeInstanceOf(OlostepServerGoneError);
+    expect(causeOf(error).code).toBe('resource_expired');
+    expect(causeOf(error).statusCode).toBe(410);
+    expect(requests).toHaveLength(1);
+  });
+
+  test('422 maps to OlostepServerUnprocessableEntity with field errors and is not retried', async () => {
+    replies = [
+      {
+        status: 422,
+        body: {
+          object: 'error',
+          id: 'err_422',
+          code: 'idempotency_key_reuse',
+          type: 'validation_error',
+          status: 422,
+          title: 'Idempotency key reused',
+          detail: 'The key was already used with a different request payload.',
+          errors: [{field: 'url', message: 'must match original request'}]
+        }
+      }
+    ];
+    const error = await client().scrapes.create({url: 'https://example.com'}).catch((err) => err);
+
+    expect(causeOf(error)).toBeInstanceOf(OlostepServerUnprocessableEntity);
+    expect(causeOf(error).code).toBe('idempotency_key_reuse');
+    expect(causeOf(error).errorResponse?.errors).toEqual([{field: 'url', message: 'must match original request'}]);
+    expect(requests).toHaveLength(1);
+  });
+
+  test('429 maps to OlostepServerRateLimitError, honors retry_after, and retries', async () => {
+    replies = [
+      {
+        status: 429,
+        headers: {'retry-after': '0.01'},
+        body: {
+          object: 'error',
+          id: 'err_429',
+          code: 'rate_limit_exceeded',
+          type: 'rate_limit_error',
+          status: 429,
+          title: 'Rate limit exceeded',
+          detail: 'Too many requests.',
+          retry_after: 0.01
+        }
+      }
+    ];
+    const error = await client({retry: {maxRetries: 1, initialDelayMs: 5}}).scrapes.create({url: 'https://example.com'}).catch((err) => err);
+
+    expect(causeOf(error)).toBeInstanceOf(OlostepServerRateLimitError);
+    expect(causeOf(error)).toBeInstanceOf(OlostepServerTemporaryIssue);
+    expect(causeOf(error).code).toBe('rate_limit_exceeded');
+    expect(causeOf(error).retryAfter).toBe(0.01);
+    expect(requests).toHaveLength(2);
+  });
+
+  test('429 ignores invalid retry_after body and header values and falls back to backoff', async () => {
+    for (const reply of [
+      {status: 429, body: {object: 'error', code: 'rate_limit_exceeded', status: 429, retry_after: null}},
+      {status: 429, body: {object: 'error', code: 'rate_limit_exceeded', status: 429, retry_after: -5}},
+      {status: 429, headers: {'retry-after': '-5'}, body: {message: 'slow down'}},
+      {status: 429, headers: {'retry-after': 'soon 12'}, body: {message: 'slow down'}}
+    ]) {
+      requests = [];
+      replies = [reply];
+      const error = await client({retry: {maxRetries: 1, initialDelayMs: 5}})
+        .scrapes.create({url: 'https://example.com'})
+        .catch((err) => err);
+
+      expect(causeOf(error)).toBeInstanceOf(OlostepServerRateLimitError);
+      expect(causeOf(error).retryAfter).toBeUndefined();
+      expect(requests).toHaveLength(2);
+    }
+  });
+
+  test('non-string detail does not break error mapping', async () => {
+    replies = [{status: 400, body: {object: 'error', code: 'bad_request', status: 400, detail: {a: 1}}}];
+    const error = await client({retry: {maxRetries: 0, initialDelayMs: 1}})
+      .scrapes.create({url: 'https://example.com'})
+      .catch((err) => err);
+
+    expect(error).toBeInstanceOf(OlostepAPIConnectionError);
+    expect(causeOf(error)).not.toBeInstanceOf(TypeError);
   });
 });
 
